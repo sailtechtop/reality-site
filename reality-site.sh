@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # reality-site.sh — REALITY 本机伪装站部署器（Debian/Ubuntu）
-# 版本 1.1.0
+# 版本 1.1.1
 #
 # 用法（交互式，直接运行按提示填写）：
 #   sudo bash reality-site.sh
@@ -12,13 +12,13 @@
 # 两种证书模式：
 #   http（默认）  Caddy 内置 ACME HTTP-01，需公网 80 可达，域名解析到本机且关闭 CDN 代理
 #   cloudflare    certbot DNS-01，不需要 80 端口；证书同步到 /etc/ssl/reality-site/
-#                 供 3X-UI 面板 / HY2 共用，续期自动更新并 reload Caddy
+#                 只给伪装站用（勿与面板/HY2 共用），续期自动更新并 reload Caddy
 #
 # 只支持 Debian 11/12/13、Ubuntu 20.04/22.04/24.04，x86_64 / aarch64。
 
 set -Eeuo pipefail
 
-VERSION=1.1.0
+VERSION=1.1.1
 CONFIG=/etc/caddy/Caddyfile
 STATE=/etc/caddy/reality-site.state
 WEBROOT=/var/www/reality-site
@@ -39,10 +39,15 @@ usage() {
 ORIGINAL_ARGC=$#
 while (($#)); do
   case "$1" in
-    --domain) DOMAIN=${2,,}; shift 2 ;;
-    --port) PORT=$2; shift 2 ;;
-    --email) EMAIL=$2; shift 2 ;;
-    --dns) DNS_MODE=$2; shift 2 ;;
+    --domain|--port|--email|--dns)
+      [[ $# -ge 2 ]] || die "参数 $1 缺少值（--help 查看用法）"
+      case "$1" in
+        --domain) DOMAIN=${2,,} ;;
+        --port) PORT=$2 ;;
+        --email) EMAIL=$2 ;;
+        --dns) DNS_MODE=$2 ;;
+      esac
+      shift 2 ;;
     --yes|-y) ASSUME_YES=1; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
     --help|-h) usage 0 ;;
@@ -86,13 +91,18 @@ if ((UNINSTALL)); then
     read -r -p '确认卸载伪装站（删配置/网页/状态/同步证书，保留 Caddy 软件包）？输入 UNINSTALL：' a
     [[ $a == UNINSTALL ]] || { say '已退出。'; exit 0; }
   fi
-  systemctl disable --now caddy 2>/dev/null || true
-  rm -f "$CONFIG" "$STATE"
-  rm -rf "$WEBROOT" "$CERT_DIR" "$BACKUP_ROOT"
-  if [[ -f $CF_CRED ]]; then
-    rm -f "$CF_CRED" /etc/letsencrypt/renewal-hooks/deploy/reality-site.sh
-    say '提示：certbot 证书未自动删除，如需清理：certbot delete --cert-name <域名>'
+  # 只有确认 Caddyfile 里只有本站时才停整个 Caddy，避免误伤其他站点
+  other_roots=$(grep -c 'root \*' "$CONFIG" 2>/dev/null || true)
+  if [[ -f $CONFIG ]] && grep -q "$WEBROOT" "$CONFIG" && [[ $other_roots -le 1 ]]; then
+    systemctl disable --now caddy 2>/dev/null || true
+    rm -f "$CONFIG"
+  else
+    say "提示：$CONFIG 里可能还有其他站点，未停 Caddy、未删 Caddyfile，请人工移除本站配置段后 reload。"
   fi
+  rm -f "$STATE"
+  rm -rf "$WEBROOT" "$CERT_DIR" "$BACKUP_ROOT"
+  rm -f "$CF_CRED" /etc/letsencrypt/renewal-hooks/deploy/reality-site.sh
+  say '提示：certbot 证书未自动删除，如需清理：certbot delete --cert-name <域名>'
   say '已卸载。Caddy 软件包保留，如需移除：apt-get remove caddy'
   exit 0
 fi
@@ -143,8 +153,12 @@ PORT=${PORT:-8443}
 DNS_MODE=${DNS_MODE:-http}
 [[ $DOMAIN =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]] \
   || die '域名格式不正确（只填域名，不要 https://、端口、路径）。用法：--domain node.example.com'
-[[ $PORT =~ ^[0-9]+$ ]] && ((PORT >= 1024 && PORT <= 65535 && PORT != 2019)) \
+[[ $PORT =~ ^[0-9]+$ ]] || die '端口需为数字。'
+PORT=$((10#$PORT))
+((PORT >= 1024 && PORT <= 65535 && PORT != 2019)) \
   || die '端口需为 1024–65535，且不能是 Caddy 管理端口 2019。'
+[[ -z $EMAIL || $EMAIL =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] \
+  || die '邮箱格式不正确。'
 # 只给这一个子域名签证书：根域名不进证书、不解析到本机，避免入口互相绑定
 if [[ $DOMAIN == www.* ]]; then
   echo '提示：不建议用 www。www 暗示主站入口，且容易和根域名绑定；建议改用 blog / notes 等子域名。' >&2
@@ -158,12 +172,26 @@ fi
 if [[ -f $CONFIG && ! -f $STATE ]]; then
   die "发现已有 $CONFIG 且不是本脚本部署的。为保留原站点已停止，请先人工处理。"
 fi
-# 端口占用检查（本脚本自己的 Caddy 除外）
-if ss -H -lnt "sport = :$PORT" | grep -qv caddy && [[ -n $(ss -H -lnt "sport = :$PORT") ]]; then
+# 端口占用检查（本脚本自己的 Caddy 除外；-p 才能看到进程名）
+listeners=$(ss -H -lntp "sport = :$PORT" || true)
+if [[ -n $listeners ]] && ! grep -q '"caddy"' <<< "$listeners"; then
   ss -lntp "sport = :$PORT" >&2
   die "TCP $PORT 已被其他服务占用。"
 fi
+if [[ $DNS_MODE == http ]]; then
+  listeners80=$(ss -H -lntp 'sport = :80' || true)
+  if [[ -n $listeners80 ]] && ! grep -q '"caddy"' <<< "$listeners80"; then
+    ss -lntp 'sport = :80' >&2
+    die 'TCP 80 已被其他服务占用，HTTP-01 验证会失败。请先停掉占用 80 的服务，或改用 --dns cloudflare。'
+  fi
+fi
 getent ahosts "$DOMAIN" >/dev/null || die "本机无法解析 $DOMAIN，请先确认 A/AAAA 记录。"
+# 解析指向提醒（NAT 等场景可能误报，只警告不拦截）
+resolved4=$(getent ahostsv4 "$DOMAIN" | awk '{print $1}' | sort -u)
+local4=$(ip -4 -o addr show scope global 2>/dev/null | awk '{split($4,a,"/"); print a[1]}' | sort -u)
+if [[ -n $resolved4 && -n $local4 ]] && ! grep -qxF -f <(echo "$local4") <<< "$resolved4"; then
+  echo "警告：$DOMAIN 解析到 ${resolved4//$'\n'/ }，与本机公网 IPv4（${local4//$'\n'/ }）不一致。HTTP-01 可能失败，请确认 A 记录指向本机且关闭 CDN 代理。" >&2
+fi
 
 say '=== 即将部署 ==='
 printf '域名：%s\n本机网站：127.0.0.1:%s（仅本机，公网 443 留给 Xray）\n证书模式：%s\n' \
@@ -177,6 +205,7 @@ fi
 if ! has caddy; then
   say '安装官方 Caddy 软件包……'
   systemctl mask caddy.service 2>/dev/null || true
+  trap 'systemctl unmask caddy.service 2>/dev/null || true' EXIT
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -qq
   apt-get install -y -qq ca-certificates curl gnupg >/dev/null
@@ -189,6 +218,7 @@ if ! has caddy; then
   apt-get update -qq
   apt-get install -y -qq caddy >/dev/null
   systemctl unmask caddy.service
+  trap - EXIT
   systemctl daemon-reload
 fi
 
@@ -197,26 +227,31 @@ TLS_LINE=''
 if [[ $DNS_MODE == cloudflare ]]; then
   say '用 certbot + Cloudflare DNS-01 申请证书……'
   export DEBIAN_FRONTEND=noninteractive
-  has certbot || { apt-get update -qq; apt-get install -y -qq certbot python3-certbot-dns-cloudflare >/dev/null; }
+  if ! has certbot || ! python3 -c 'import certbot_dns_cloudflare' 2>/dev/null; then
+    apt-get update -qq; apt-get install -y -qq certbot python3-certbot-dns-cloudflare >/dev/null
+  fi
   install -d -m 700 /etc/letsencrypt
-  umask 077
-  printf 'dns_cloudflare_api_token = %s\n' "$CF_API_TOKEN" > "$CF_CRED"
+  (umask 077; printf 'dns_cloudflare_api_token = %s\n' "$CF_API_TOKEN" > "$CF_CRED")
   chmod 600 "$CF_CRED"
-  install -d -m 755 "$CERT_DIR"
+  install -d -o root -g caddy -m 750 "$CERT_DIR"
   # 续期钩子：同步证书到固定路径并 reload Caddy（此证书只给伪装站用，勿与面板/HY2 共用）
   install -d /etc/letsencrypt/renewal-hooks/deploy
   cat > /etc/letsencrypt/renewal-hooks/deploy/reality-site.sh <<EOF
 #!/bin/sh
-install -m 644 "\$RENEWED_LINEAGE/fullchain.pem" "$CERT_DIR/fullchain.pem"
-install -m 600 "\$RENEWED_LINEAGE/privkey.pem" "$CERT_DIR/privkey.pem"
-systemctl reload caddy 2>/dev/null || true
+# 只处理本站证书，避免其他域名续期时误覆盖
+[ "\$RENEWED_LINEAGE" = "/etc/letsencrypt/live/$DOMAIN" ] || exit 0
+install -o root -g caddy -m 644 "\$RENEWED_LINEAGE/fullchain.pem" "$CERT_DIR/fullchain.pem" || exit 1
+install -o root -g caddy -m 640 "\$RENEWED_LINEAGE/privkey.pem" "$CERT_DIR/privkey.pem" || exit 1
+systemctl reload caddy
 EOF
   chmod +x /etc/letsencrypt/renewal-hooks/deploy/reality-site.sh
-  certbot certonly --non-interactive --agree-tos --dns-cloudflare \
-    --dns-cloudflare-credentials "$CF_CRED" --dns-cloudflare-propagation-seconds 30 \
-    -d "$DOMAIN" ${EMAIL:+-m "$EMAIL"} ${EMAIL:-"--register-unsafely-without-email"}
-  install -m 644 "/etc/letsencrypt/live/$DOMAIN/fullchain.pem" "$CERT_DIR/fullchain.pem"
-  install -m 600 "/etc/letsencrypt/live/$DOMAIN/privkey.pem" "$CERT_DIR/privkey.pem"
+  certbot_args=(certonly --non-interactive --agree-tos --dns-cloudflare
+    --dns-cloudflare-credentials "$CF_CRED" --dns-cloudflare-propagation-seconds 30
+    -d "$DOMAIN")
+  if [[ -n $EMAIL ]]; then certbot_args+=(--email "$EMAIL"); else certbot_args+=(--register-unsafely-without-email); fi
+  certbot "${certbot_args[@]}"
+  install -o root -g caddy -m 644 "/etc/letsencrypt/live/$DOMAIN/fullchain.pem" "$CERT_DIR/fullchain.pem"
+  install -o root -g caddy -m 640 "/etc/letsencrypt/live/$DOMAIN/privkey.pem" "$CERT_DIR/privkey.pem"
   TLS_LINE="    tls $CERT_DIR/fullchain.pem $CERT_DIR/privkey.pem"
 fi
 
@@ -290,13 +325,23 @@ HTML
 HTML
   printf 'User-agent: *\nAllow: /\n' > "$WEBROOT/robots.txt"
 fi
+chmod 755 "$WEBROOT"; chmod 644 "$WEBROOT"/* 2>/dev/null || true
 
 # ---------- 备份（只保留最近 3 份）+ 写配置 ----------
+BACKUP_FILE=''
 if [[ -f $CONFIG ]]; then
   install -d -m 700 "$BACKUP_ROOT"
-  cp -p "$CONFIG" "$BACKUP_ROOT/Caddyfile.$(date +%Y%m%d-%H%M%S)"
+  BACKUP_FILE="$BACKUP_ROOT/Caddyfile.$(date +%Y%m%d-%H%M%S)"
+  cp -p "$CONFIG" "$BACKUP_FILE"
   ls -t "$BACKUP_ROOT"/Caddyfile.* 2>/dev/null | tail -n +4 | xargs -r rm -f
 fi
+rollback() {
+  if [[ -n $BACKUP_FILE && -f $BACKUP_FILE ]]; then
+    cp -p "$BACKUP_FILE" "$CONFIG"
+    systemctl reload caddy 2>/dev/null || systemctl restart caddy 2>/dev/null || true
+    echo '已恢复部署前的 Caddy 配置。' >&2
+  fi
+}
 
 cat > "$CONFIG" <<EOF
 {
@@ -326,10 +371,9 @@ $TLS_LINE
 }
 EOF
 caddy fmt --overwrite "$CONFIG" >/dev/null
-caddy validate --config "$CONFIG" --adapter caddyfile >/dev/null \
-  || die 'Caddy 配置校验失败，未启动。'
-printf 'domain=%s\nlocal_port=%s\ndns_mode=%s\nversion=%s\n' "$DOMAIN" "$PORT" "$DNS_MODE" "$VERSION" > "$STATE"
-chmod 600 "$STATE"
+if ! caddy validate --config "$CONFIG" --adapter caddyfile >/dev/null; then
+  rollback; die 'Caddy 配置校验失败，未启动。'
+fi
 
 systemctl enable caddy >/dev/null 2>&1
 if systemctl is-active --quiet caddy; then systemctl reload caddy; else systemctl start caddy; fi
@@ -343,7 +387,13 @@ for _ in $(seq 1 30); do
   [[ $code == 200 ]] && { ok=1; break; }
   sleep 3
 done
-((ok)) || die "本机 HTTPS 未返回 200。看日志：journalctl -u caddy -n 60 --no-pager"
+if ((!ok)); then
+  rollback
+  die "本机 HTTPS 未返回 200。看日志：journalctl -u caddy -n 60 --no-pager"
+fi
+# 验证通过后才写部署状态
+printf 'domain=%s\nlocal_port=%s\ndns_mode=%s\nversion=%s\n' "$DOMAIN" "$PORT" "$DNS_MODE" "$VERSION" > "$STATE"
+chmod 600 "$STATE"
 
 hver=$(curl -s --noproxy '*' --http2 --max-time 5 --resolve "$DOMAIN:$PORT:127.0.0.1" \
   -o /dev/null -w '%{http_version}' "https://$DOMAIN:$PORT/" || true)
@@ -351,16 +401,20 @@ hver=$(curl -s --noproxy '*' --http2 --max-time 5 --resolve "$DOMAIN:$PORT:127.0
 
 if has openssl; then
   tls=$(echo | openssl s_client -connect "127.0.0.1:$PORT" -servername "$DOMAIN" \
-    -tls1_3 -groups X25519 2>/dev/null | grep -E 'Protocol|Negotiated TLS1.3 group|Server Temp Key' || true)
+    -verify_hostname "$DOMAIN" -tls1_3 -groups X25519 2>/dev/null \
+    | grep -E 'Protocol|Negotiated TLS1.3 group|Server Temp Key|Verify return code' || true)
   echo "TLS 检查：${tls:-未取得结果}"
-  grep -qi 'x25519' <<< "$tls" && echo 'TLS 1.3 + X25519：OK' \
-    || echo '警告：未确认 X25519，Reality Dest 可能不兼容，请检查。'
+  if grep -qi 'x25519' <<< "$tls" && grep -q 'Verify return code: 0' <<< "$tls"; then
+    echo 'TLS 1.3 + X25519 + 证书域名：OK'
+  else
+    echo '警告：未确认 X25519 或证书域名校验未通过，Reality Dest 可能不兼容，请检查。'
+  fi
 fi
 
 say '=== 部署完成，3X-UI 里这样填 ==='
 printf 'SNI：%s\nTarget/Dest：127.0.0.1:%s\nXver：0\n网页目录：%s\n' "$DOMAIN" "$PORT" "$WEBROOT"
 if [[ $DNS_MODE == cloudflare ]]; then
-  printf '共用证书：%s/fullchain.pem 与 privkey.pem（面板/HY2 引用此路径，续期自动更新）\n' "$CERT_DIR"
+  printf '本站证书：%s/fullchain.pem 与 privkey.pem（只给伪装站用，勿与面板/HY2 共用；续期自动更新）\n' "$CERT_DIR"
 else
   printf '证书由 Caddy 自动续期；80 端口需保持公网可达供续期验证。\n'
 fi
