@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # reality-site.sh — REALITY 本机伪装站部署器（Debian/Ubuntu）
-# 版本 1.1.3
+# 版本 1.1.4
 #
 # 用法（交互式，直接运行按提示填写）：
 #   sudo bash reality-site.sh
@@ -18,7 +18,7 @@
 
 set -Eeuo pipefail
 
-VERSION=1.1.3
+VERSION=1.1.4
 CONFIG=/etc/caddy/Caddyfile
 FRAGMENT=/etc/caddy/conf.d/reality-site.caddy
 STATE=/etc/caddy/reality-site.state
@@ -102,9 +102,13 @@ if ((UNINSTALL)); then
   else
     systemctl reload caddy 2>/dev/null || true
   fi
+  state_mode=$(sed -n 's/^dns_mode=//p' "$STATE" 2>/dev/null || true)
   rm -f "$STATE"
-  rm -rf "$WEBROOT" "$CERT_DIR" "$BACKUP_ROOT"
-  rm -f "$CF_CRED" /etc/letsencrypt/renewal-hooks/deploy/reality-site.sh
+  rm -rf "$WEBROOT" "$BACKUP_ROOT"
+  if [[ $state_mode == cloudflare ]]; then
+    rm -rf "$CERT_DIR"
+    rm -f "$CF_CRED" /etc/letsencrypt/renewal-hooks/deploy/reality-site.sh
+  fi
   say '提示：certbot 证书未自动删除，如需清理：certbot delete --cert-name <域名>'
   say '已卸载。Caddy 软件包保留，如需移除：apt-get remove caddy'
   exit 0
@@ -192,12 +196,12 @@ getent ahosts "$DOMAIN" >/dev/null || die "本机无法解析 $DOMAIN，请先�
 # 解析指向提醒（NAT 等场景可能误报，只警告不拦截）
 resolved4=$(getent ahostsv4 "$DOMAIN" | awk '{print $1}' | sort -u)
 local4=$(ip -4 -o addr show scope global 2>/dev/null | awk '{split($4,a,"/"); print a[1]}' | sort -u)
-if [[ -n $resolved4 && -n $local4 ]] && ! grep -qxF -f <(echo "$local4") <<< "$resolved4"; then
+if [[ -n $resolved4 ]] && { [[ -z $local4 ]] || ! grep -qxF -f <(printf '%s\n' "$local4") <<< "$resolved4"; }; then
   echo "警告：$DOMAIN 解析到 ${resolved4//$'\n'/ }，与本机公网 IPv4（${local4//$'\n'/ }）不一致。HTTP-01 可能失败，请确认 A 记录指向本机且关闭 CDN 代理。" >&2
 fi
 resolved6=$(getent ahostsv6 "$DOMAIN" 2>/dev/null | awk '{print $1}' | grep -v '^::ffff:' | sort -u || true)
 local6=$(ip -6 -o addr show scope global 2>/dev/null | awk '{split($4,a,"/"); print a[1]}' | sort -u || true)
-if [[ -n $resolved6 ]] && ! grep -qxF -f <(echo "$local6") <<< "$resolved6"; then
+if [[ -n $resolved6 ]] && { [[ -z $local6 ]] || ! grep -qxF -f <(printf '%s\n' "$local6") <<< "$resolved6"; }; then
   echo "警告：$DOMAIN 有 AAAA 记录（${resolved6//$'\n'/ }）但不指向本机 IPv6。Let's Encrypt 可能走 IPv6 验证导致失败，建议删除错误 AAAA 或改对。" >&2
 fi
 
@@ -234,6 +238,13 @@ fi
 TLS_LINE=''
 if [[ $DNS_MODE == cloudflare ]]; then
   say '用 certbot + Cloudflare DNS-01 申请证书……'
+  if [[ ! -f $STATE ]]; then
+    for f in "$CF_CRED" /etc/letsencrypt/renewal-hooks/deploy/reality-site.sh; do
+      [[ -e $f ]] && die "发现已有 $f 且不是本脚本部署的。为避免覆盖请先人工处理。"
+    done
+    [[ -d $CERT_DIR && -n $(ls -A "$CERT_DIR" 2>/dev/null) ]] \
+      && die "发现已有 $CERT_DIR 且非空、不是本脚本部署的。为避免覆盖请先人工处理。"
+  fi
   export DEBIAN_FRONTEND=noninteractive
   if has certbot && [[ $(readlink -f "$(command -v certbot)") == /snap/* ]]; then
     die '检测到 Snap 版 Certbot，与 apt 版插件不兼容。请先卸载 Snap 版（snap remove certbot），或改用 HTTP-01 模式。'
@@ -438,8 +449,12 @@ if ! caddy validate --config "$CONFIG" --adapter caddyfile >/dev/null; then
   rollback; die 'Caddy 配置校验失败，未启动。'
 fi
 
-systemctl enable caddy >/dev/null 2>&1
-if systemctl is-active --quiet caddy; then systemctl reload caddy; else systemctl start caddy; fi
+systemctl enable caddy >/dev/null 2>&1 || true
+if systemctl is-active --quiet caddy; then
+  systemctl reload caddy || { rollback; die 'Caddy reload 失败，已回滚。看日志：journalctl -u caddy -n 60 --no-pager'; }
+else
+  systemctl start caddy || { rollback; die 'Caddy 启动失败，已回滚。看日志：journalctl -u caddy -n 60 --no-pager'; }
+fi
 
 # ---------- 验证：HTTPS 200 + HTTP/2 + TLS1.3/X25519（Reality Dest 硬要求）----------
 say '验证本机 HTTPS（证书签发可能需要几十秒）……'
