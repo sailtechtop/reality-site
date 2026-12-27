@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # reality-site.sh — REALITY 本机伪装站部署器（Debian/Ubuntu）
-# 版本 1.1.1
+# 版本 1.1.2
 #
 # 用法（交互式，直接运行按提示填写）：
 #   sudo bash reality-site.sh
@@ -18,8 +18,9 @@
 
 set -Eeuo pipefail
 
-VERSION=1.1.1
+VERSION=1.1.2
 CONFIG=/etc/caddy/Caddyfile
+FRAGMENT=/etc/caddy/conf.d/reality-site.caddy
 STATE=/etc/caddy/reality-site.state
 WEBROOT=/var/www/reality-site
 BACKUP_ROOT=/var/backups/reality-site
@@ -91,13 +92,15 @@ if ((UNINSTALL)); then
     read -r -p '确认卸载伪装站（删配置/网页/状态/同步证书，保留 Caddy 软件包）？输入 UNINSTALL：' a
     [[ $a == UNINSTALL ]] || { say '已退出。'; exit 0; }
   fi
-  # 只有确认 Caddyfile 里只有本站时才停整个 Caddy，避免误伤其他站点
-  other_roots=$(grep -c 'root \*' "$CONFIG" 2>/dev/null || true)
-  if [[ -f $CONFIG ]] && grep -q "$WEBROOT" "$CONFIG" && [[ $other_roots -le 1 ]]; then
+  # 只删本站配置片段并 reload，不停整个 Caddy、不动其他站点
+  rm -f "$FRAGMENT"
+  main_sites=$(grep -cE '^[A-Za-z0-9*].*\{[[:space:]]*$' "$CONFIG" 2>/dev/null || true)
+  if grep -q 'reality-site:managed-main' "$CONFIG" 2>/dev/null \
+     && [[ $main_sites -le 0 ]] && ! ls /etc/caddy/conf.d/*.caddy >/dev/null 2>&1; then
     systemctl disable --now caddy 2>/dev/null || true
     rm -f "$CONFIG"
   else
-    say "提示：$CONFIG 里可能还有其他站点，未停 Caddy、未删 Caddyfile，请人工移除本站配置段后 reload。"
+    systemctl reload caddy 2>/dev/null || true
   fi
   rm -f "$STATE"
   rm -rf "$WEBROOT" "$CERT_DIR" "$BACKUP_ROOT"
@@ -153,7 +156,7 @@ PORT=${PORT:-8443}
 DNS_MODE=${DNS_MODE:-http}
 [[ $DOMAIN =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]] \
   || die '域名格式不正确（只填域名，不要 https://、端口、路径）。用法：--domain node.example.com'
-[[ $PORT =~ ^[0-9]+$ ]] || die '端口需为数字。'
+[[ $PORT =~ ^[0-9]{1,5}$ ]] || die '端口需为 1–5 位数字。'
 PORT=$((10#$PORT))
 ((PORT >= 1024 && PORT <= 65535 && PORT != 2019)) \
   || die '端口需为 1024–65535，且不能是 Caddy 管理端口 2019。'
@@ -168,9 +171,9 @@ if [[ $DNS_MODE == cloudflare && -z ${CF_API_TOKEN:-} ]]; then
   die 'cloudflare 模式需要环境变量 CF_API_TOKEN（只授权该域名区域的 DNS 编辑令牌，不要用 Global API Key）。'
 fi
 
-# 已有非本脚本的 Caddy 配置时不覆盖
-if [[ -f $CONFIG && ! -f $STATE ]]; then
-  die "发现已有 $CONFIG 且不是本脚本部署的。为保留原站点已停止，请先人工处理。"
+# 本站配置放在独立片段里，不覆盖用户自己的 Caddyfile 站点
+if [[ -f $FRAGMENT && ! -f $STATE ]]; then
+  die "发现已有 $FRAGMENT 且不是本脚本部署的。为保留原配置已停止，请先人工处理。"
 fi
 # 端口占用检查（本脚本自己的 Caddy 除外；-p 才能看到进程名）
 listeners=$(ss -H -lntp "sport = :$PORT" || true)
@@ -240,9 +243,24 @@ if [[ $DNS_MODE == cloudflare ]]; then
 #!/bin/sh
 # 只处理本站证书，避免其他域名续期时误覆盖
 [ "\$RENEWED_LINEAGE" = "/etc/letsencrypt/live/$DOMAIN" ] || exit 0
-install -o root -g caddy -m 644 "\$RENEWED_LINEAGE/fullchain.pem" "$CERT_DIR/fullchain.pem" || exit 1
-install -o root -g caddy -m 640 "\$RENEWED_LINEAGE/privkey.pem" "$CERT_DIR/privkey.pem" || exit 1
-systemctl reload caddy
+tmp=\$(mktemp -d) || exit 1
+trap 'rm -rf "\$tmp"' EXIT
+install -o root -g caddy -m 644 "\$RENEWED_LINEAGE/fullchain.pem" "\$tmp/fullchain.pem" || exit 1
+install -o root -g caddy -m 640 "\$RENEWED_LINEAGE/privkey.pem" "\$tmp/privkey.pem" || exit 1
+# 验证证书与私钥匹配后再替换，避免半套证书
+cert_hash=\$(openssl x509 -in "\$tmp/fullchain.pem" -pubkey -noout | openssl pkey -pubin -outform DER 2>/dev/null | sha256sum | cut -d' ' -f1)
+key_hash=\$(openssl pkey -in "\$tmp/privkey.pem" -pubout -outform DER 2>/dev/null | sha256sum | cut -d' ' -f1)
+[ -n "\$cert_hash" ] && [ "\$cert_hash" = "\$key_hash" ] || { echo "reality-site: 证书与私钥不匹配，未替换" >&2; exit 1; }
+cp -p "$CERT_DIR/fullchain.pem" "\$tmp/fullchain.bak" 2>/dev/null || true
+cp -p "$CERT_DIR/privkey.pem" "\$tmp/privkey.bak" 2>/dev/null || true
+mv "\$tmp/fullchain.pem" "$CERT_DIR/fullchain.pem" && mv "\$tmp/privkey.pem" "$CERT_DIR/privkey.pem" || exit 1
+if ! systemctl reload caddy; then
+  [ -f "\$tmp/fullchain.bak" ] && cp -p "\$tmp/fullchain.bak" "$CERT_DIR/fullchain.pem"
+  [ -f "\$tmp/privkey.bak" ] && cp -p "\$tmp/privkey.bak" "$CERT_DIR/privkey.pem"
+  systemctl reload caddy 2>/dev/null || true
+  echo "reality-site: reload 失败，已恢复旧证书" >&2
+  exit 1
+fi
 EOF
   chmod +x /etc/letsencrypt/renewal-hooks/deploy/reality-site.sh
   certbot_args=(certonly --non-interactive --agree-tos --dns-cloudflare
@@ -328,22 +346,36 @@ fi
 chmod 755 "$WEBROOT"; chmod 644 "$WEBROOT"/* 2>/dev/null || true
 
 # ---------- 备份（只保留最近 3 份）+ 写配置 ----------
-BACKUP_FILE=''
-if [[ -f $CONFIG ]]; then
+BACKUP_FILE='' MAIN_BACKUP='' MAIN_CREATED=0
+install -d -m 755 "$(dirname "$FRAGMENT")"
+if [[ -f $FRAGMENT ]]; then
   install -d -m 700 "$BACKUP_ROOT"
-  BACKUP_FILE="$BACKUP_ROOT/Caddyfile.$(date +%Y%m%d-%H%M%S)"
-  cp -p "$CONFIG" "$BACKUP_FILE"
-  ls -t "$BACKUP_ROOT"/Caddyfile.* 2>/dev/null | tail -n +4 | xargs -r rm -f
+  BACKUP_FILE="$BACKUP_ROOT/reality-site.caddy.$(date +%Y%m%d-%H%M%S)"
+  cp -p "$FRAGMENT" "$BACKUP_FILE"
+  ls -t "$BACKUP_ROOT"/reality-site.caddy.* 2>/dev/null | tail -n +4 | xargs -r rm -f
 fi
 rollback() {
   if [[ -n $BACKUP_FILE && -f $BACKUP_FILE ]]; then
-    cp -p "$BACKUP_FILE" "$CONFIG"
-    systemctl reload caddy 2>/dev/null || systemctl restart caddy 2>/dev/null || true
-    echo '已恢复部署前的 Caddy 配置。' >&2
+    cp -p "$BACKUP_FILE" "$FRAGMENT"
+  else
+    rm -f "$FRAGMENT"
   fi
+  if ((MAIN_CREATED)); then
+    rm -f "$CONFIG"
+    systemctl disable --now caddy 2>/dev/null || true
+  elif [[ -n $MAIN_BACKUP && -f $MAIN_BACKUP ]]; then
+    cp -p "$MAIN_BACKUP" "$CONFIG"
+    systemctl reload caddy 2>/dev/null || systemctl restart caddy 2>/dev/null || true
+  else
+    systemctl reload caddy 2>/dev/null || true
+  fi
+  echo '已回滚到部署前的 Caddy 配置状态。' >&2
 }
-
-cat > "$CONFIG" <<EOF
+# 主配置：不存在则创建（带全局选项+import）；已存在则只确保有 import 行，不动用户站点
+if [[ ! -f $CONFIG ]]; then
+  MAIN_CREATED=1
+  cat > "$CONFIG" <<EOF
+# reality-site:managed-main
 {
 ${EMAIL:+    email $EMAIL
 }    auto_https disable_redirects
@@ -352,7 +384,17 @@ ${EMAIL:+    email $EMAIL
         protocols h1 h2
     }
 }
+import /etc/caddy/conf.d/*.caddy
+EOF
+elif ! grep -Eq '^[[:space:]]*import[[:space:]]+/etc/caddy/conf\.d/' "$CONFIG"; then
+  install -d -m 700 "$BACKUP_ROOT"
+  MAIN_BACKUP="$BACKUP_ROOT/Caddyfile.main.$(date +%Y%m%d-%H%M%S)"
+  cp -p "$CONFIG" "$MAIN_BACKUP"
+  printf '\nimport /etc/caddy/conf.d/*.caddy\n' >> "$CONFIG"
+  echo '提示：已在现有 Caddyfile 末尾添加 conf.d import 行（原文件已备份），未改动你的其他站点。'
+fi
 
+cat > "$FRAGMENT" <<EOF
 https://$DOMAIN:$PORT, https://:$PORT {
     bind 127.0.0.1
 $TLS_LINE
@@ -406,12 +448,18 @@ if has openssl; then
   echo "TLS 检查：${tls:-未取得结果}"
   if grep -qi 'x25519' <<< "$tls" && grep -q 'Verify return code: 0' <<< "$tls"; then
     echo 'TLS 1.3 + X25519 + 证书域名：OK'
+    REALITY_OK=1
   else
     echo '警告：未确认 X25519 或证书域名校验未通过，Reality Dest 可能不兼容，请检查。'
   fi
 fi
 
-say '=== 部署完成，3X-UI 里这样填 ==='
+REALITY_OK=${REALITY_OK:-0}
+if ((REALITY_OK)); then
+  say '=== 部署完成，REALITY 兼容性检查通过。3X-UI 里这样填 ==='
+else
+  say '=== 网站部署完成，但 REALITY 兼容性检查未通过（见上方警告）。3X-UI 里这样填 ==='
+fi
 printf 'SNI：%s\nTarget/Dest：127.0.0.1:%s\nXver：0\n网页目录：%s\n' "$DOMAIN" "$PORT" "$WEBROOT"
 if [[ $DNS_MODE == cloudflare ]]; then
   printf '本站证书：%s/fullchain.pem 与 privkey.pem（只给伪装站用，勿与面板/HY2 共用；续期自动更新）\n' "$CERT_DIR"
