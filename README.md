@@ -41,7 +41,7 @@ DNS-01 模式下证书同步到 `/etc/ssl/reality-site/`，续期自动更新。
 
 ## 其他
 
-- 伪装页从 5 套不同人设中随机生成，文件在 `/var/www/reality-site/`，可自行修改，重跑脚本不覆盖。
+- 伪装站从 5 套不同人设中随机生成：首页、6 篇带日期的文章页、关于页，文件在 `/var/www/reality-site/`，可自行修改，重跑脚本不覆盖。
 - 部署后自动验证 HTTPS、HTTP/2 和 TLS 1.3 + X25519（REALITY Dest 硬要求）。
 - 卸载：`sudo bash reality-site.sh --uninstall`
 - 支持 Debian 11/12/13、Ubuntu 20.04/22.04/24.04，x86_64 / aarch64。
