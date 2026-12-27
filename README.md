@@ -16,24 +16,26 @@ sudo bash /root/reality-site.sh
 ```
 
 直接运行进入交互式部署，按提示填域名、选证书验证方式即可。
-也可以参数一次给全（非交互）：`sudo bash /root/reality-site.sh --domain www.example.com --yes`
+也可以参数一次给全（非交互）：`sudo bash /root/reality-site.sh --domain blog.example.com --yes`
 
 默认走 HTTP-01 验证（需公网 80 可达），Caddy 自动申请和续期证书。
-`www` 子域名会自动把根域名一并纳入证书和站点，根域名也需加 A 记录指向本机。
+只给这一个子域名签证书：根域名不进证书、也不要解析到本机，避免两个入口互相绑定。
 
 不想开 80 端口可用 Cloudflare DNS-01（域名需托管在 Cloudflare，
 令牌只授权该域名区域的 DNS 编辑，不要用 Global API Key）：
 
 ```bash
-sudo CF_API_TOKEN=你的令牌 bash /root/reality-site.sh --domain www.example.com --dns cloudflare
+sudo CF_API_TOKEN=你的令牌 bash /root/reality-site.sh --domain blog.example.com --dns cloudflare
 ```
 
-DNS-01 模式下证书同步到 `/etc/ssl/reality-site/`，3X-UI 面板和 HY2
-可引用同一张证书，续期自动更新。
+DNS-01 模式下证书同步到 `/etc/ssl/reality-site/`，续期自动更新。
+这张证书只给伪装站用，不要和 3X-UI 面板、HY2 共用：共用同一张证书，
+不同端口、不同服务会被证书指纹关联到同一台机器。面板和 HY2 各自
+另签一张免费证书即可。
 
 ## 3X-UI 里填
 
-- SNI：你的域名（如 `www.example.com`）
+- SNI：你的域名（如 `blog.example.com`）
 - Target / Dest：`127.0.0.1:8443`
 - Xver：`0`
 
@@ -44,5 +46,6 @@ DNS-01 模式下证书同步到 `/etc/ssl/reality-site/`，3X-UI 面板和 HY2
 - 卸载：`sudo bash reality-site.sh --uninstall`
 - 支持 Debian 11/12/13、Ubuntu 20.04/22.04/24.04，x86_64 / aarch64。
 
-子域名建议用 `www` / `blog` / `notes` 这类正经网站名，不要用
-node / vpn / 商家名等暴露用途的词。
+子域名建议用 `blog` / `notes` 这类正经网站名，不要用
+node / vpn / 商家名等暴露用途的词。也不建议用 `www`：它暗示主站
+入口，容易和根域名绑定，根域名以后想另作他用也摘不干净。

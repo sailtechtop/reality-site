@@ -5,8 +5,8 @@
 # 用法（交互式，直接运行按提示填写）：
 #   sudo bash reality-site.sh
 # 用法（非交互，参数一次给全）：
-#   sudo bash reality-site.sh --domain www.example.com [--port 8443] [--email a@b.com] [--yes]
-#   sudo CF_API_TOKEN=xxxx bash reality-site.sh --domain www.example.com --dns cloudflare
+#   sudo bash reality-site.sh --domain blog.example.com [--port 8443] [--email a@b.com] [--yes]
+#   sudo CF_API_TOKEN=xxxx bash reality-site.sh --domain blog.example.com --dns cloudflare
 #   sudo bash reality-site.sh --uninstall
 #
 # 两种证书模式：
@@ -106,7 +106,7 @@ if [[ -z $DOMAIN || -z $DNS_MODE ]]; then
   say '=== REALITY 本机伪装站部署 ==='
   echo '先确认：域名 A 记录已指向本机 IPv4，且关闭 CDN 代理（Cloudflare 关小黄云）。'
   while [[ -z $DOMAIN ]]; do
-    read -r -p '网站域名（如 www.example.com，只填域名）：' DOMAIN
+    read -r -p '网站域名（如 blog.example.com，只填域名）：' DOMAIN
     DOMAIN=${DOMAIN,,}
     [[ $DOMAIN =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]] \
       || { echo '域名格式不正确，不要带 https://、端口或路径。'; DOMAIN=''; }
@@ -115,7 +115,7 @@ if [[ -z $DOMAIN || -z $DNS_MODE ]]; then
     echo
     echo '证书验证方式：'
     echo '  1) HTTP-01（默认）：需公网 80 可达，不需要任何令牌'
-    echo '  2) Cloudflare DNS-01：不需要 80 端口，需 Cloudflare API Token，证书可供面板/HY2 共用'
+    echo '  2) Cloudflare DNS-01：不需要 80 端口，需 Cloudflare API Token，证书同步到固定路径'
     while true; do
       read -r -p '请选择 [1]：' choice
       case "${choice:-1}" in
@@ -145,9 +145,10 @@ DNS_MODE=${DNS_MODE:-http}
   || die '域名格式不正确（只填域名，不要 https://、端口、路径）。用法：--domain node.example.com'
 [[ $PORT =~ ^[0-9]+$ ]] && ((PORT >= 1024 && PORT <= 65535 && PORT != 2019)) \
   || die '端口需为 1024–65535，且不能是 Caddy 管理端口 2019。'
-# www 子域名时把根域名一并纳入证书和站点，避免根域名打不开/证书不匹配
-ROOT_DOMAIN=''
-[[ $DOMAIN == www.* ]] && ROOT_DOMAIN=${DOMAIN#www.}
+# 只给这一个子域名签证书：根域名不进证书、不解析到本机，避免入口互相绑定
+if [[ $DOMAIN == www.* ]]; then
+  echo '提示：不建议用 www。www 暗示主站入口，且容易和根域名绑定；建议改用 blog / notes 等子域名。' >&2
+fi
 [[ $DNS_MODE == http || $DNS_MODE == cloudflare ]] || die '--dns 只支持 http 或 cloudflare。'
 if [[ $DNS_MODE == cloudflare && -z ${CF_API_TOKEN:-} ]]; then
   die 'cloudflare 模式需要环境变量 CF_API_TOKEN（只授权该域名区域的 DNS 编辑令牌，不要用 Global API Key）。'
@@ -163,10 +164,6 @@ if ss -H -lnt "sport = :$PORT" | grep -qv caddy && [[ -n $(ss -H -lnt "sport = :
   die "TCP $PORT 已被其他服务占用。"
 fi
 getent ahosts "$DOMAIN" >/dev/null || die "本机无法解析 $DOMAIN，请先确认 A/AAAA 记录。"
-if [[ -n $ROOT_DOMAIN ]]; then
-  getent ahosts "$ROOT_DOMAIN" >/dev/null \
-    || die "根域名 $ROOT_DOMAIN 无法解析。www 模式会把根域名一并签进证书，请先给根域名也加 A 记录指向本机（关 CDN 代理）。"
-fi
 
 say '=== 即将部署 ==='
 printf '域名：%s\n本机网站：127.0.0.1:%s（仅本机，公网 443 留给 Xray）\n证书模式：%s\n' \
@@ -195,7 +192,7 @@ if ! has caddy; then
   systemctl daemon-reload
 fi
 
-# ---------- DNS-01：certbot 签证书并同步共用 ----------
+# ---------- DNS-01：certbot 签证书并同步到固定路径 ----------
 TLS_LINE=''
 if [[ $DNS_MODE == cloudflare ]]; then
   say '用 certbot + Cloudflare DNS-01 申请证书……'
@@ -206,7 +203,7 @@ if [[ $DNS_MODE == cloudflare ]]; then
   printf 'dns_cloudflare_api_token = %s\n' "$CF_API_TOKEN" > "$CF_CRED"
   chmod 600 "$CF_CRED"
   install -d -m 755 "$CERT_DIR"
-  # 续期钩子：同步证书到共用路径并 reload Caddy（面板/HY2 引用同一路径）
+  # 续期钩子：同步证书到固定路径并 reload Caddy（此证书只给伪装站用，勿与面板/HY2 共用）
   install -d /etc/letsencrypt/renewal-hooks/deploy
   cat > /etc/letsencrypt/renewal-hooks/deploy/reality-site.sh <<EOF
 #!/bin/sh
@@ -217,7 +214,7 @@ EOF
   chmod +x /etc/letsencrypt/renewal-hooks/deploy/reality-site.sh
   certbot certonly --non-interactive --agree-tos --dns-cloudflare \
     --dns-cloudflare-credentials "$CF_CRED" --dns-cloudflare-propagation-seconds 30 \
-    -d "$DOMAIN" ${ROOT_DOMAIN:+-d "$ROOT_DOMAIN"} ${EMAIL:+-m "$EMAIL"} ${EMAIL:-"--register-unsafely-without-email"}
+    -d "$DOMAIN" ${EMAIL:+-m "$EMAIL"} ${EMAIL:-"--register-unsafely-without-email"}
   install -m 644 "/etc/letsencrypt/live/$DOMAIN/fullchain.pem" "$CERT_DIR/fullchain.pem"
   install -m 600 "/etc/letsencrypt/live/$DOMAIN/privkey.pem" "$CERT_DIR/privkey.pem"
   TLS_LINE="    tls $CERT_DIR/fullchain.pem $CERT_DIR/privkey.pem"
@@ -278,7 +275,7 @@ ${EMAIL:+    email $EMAIL
     }
 }
 
-https://$DOMAIN:$PORT, ${ROOT_DOMAIN:+https://$ROOT_DOMAIN:$PORT, }https://:$PORT {
+https://$DOMAIN:$PORT, https://:$PORT {
     bind 127.0.0.1
 $TLS_LINE
     root * $WEBROOT
