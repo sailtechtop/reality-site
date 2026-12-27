@@ -231,6 +231,32 @@ if [[ ! -f $WEBROOT/index.html ]]; then
     '纸上城市|Notes on urban life|城市观察与旧建筑|在街道和建筑之间，寻找城市的记忆。|#f6f4f1|#2e2a33|#716a7d'
   )
   IFS='|' read -r title sub desc intro bg fg accent <<< "${personas[RANDOM % ${#personas[@]}]}"
+  style="body{margin:0;background:$bg;color:$fg;font-family:system-ui,-apple-system,\"Noto Sans CJK SC\",sans-serif;line-height:1.9}main{max-width:880px;margin:auto;padding:56px 28px}header{display:flex;justify-content:space-between;align-items:baseline;border-bottom:1px solid ${accent}33;padding-bottom:18px}header a{color:$fg;text-decoration:none;font-weight:600}nav a{color:$accent;margin-left:18px;font-weight:400}small{letter-spacing:.18em;color:$accent}h1{font-size:clamp(30px,5vw,48px);line-height:1.3;margin:14px 0}h2{font-size:21px;margin:6px 0}article{padding:18px 0 22px;border-bottom:1px solid ${accent}33}article a{color:$fg;text-decoration:none}time{color:$accent;font-size:14px}footer{margin-top:40px;color:$accent;font-size:14px}"
+  titles=('近来的记录' '慢慢走，慢慢看' '季节的回信' '一些零碎的想法' '旧照片与新日子' '关于安静这件事')
+  bodies=(
+    '有些事不用急着想明白，先把眼前的生活照顾好。季节换了颜色，节奏也跟着慢下来。'
+    '出门的时候没有带太多东西，只带了水和一本旧书。走走停停，看到什么就记下什么。'
+    '整理旧物的时候翻到几年前的票据，时间一下子变得具体起来。原来很多事都还记得。'
+    '把日程排得太满，人就容易只剩下赶路。留一点空白，反而能听见自己在想什么。'
+    '天气好的时候适合把窗户全部打开，让风把屋子里的闷气带走，心情也跟着轻一点。'
+    '安静不是没有声音，而是声音都在该在的位置。这样的日子，适合慢慢过。'
+  )
+  articles=''
+  for i in 0 1 2 3 4 5; do
+    d=$(date -d "-$((i * 23 + 5)) days" +%Y-%m-%d)
+    articles+="<article><time>$d</time><h2><a href=\"/post-$i.html\">${titles[i]}</a></h2><p>${bodies[i]}</p></article>"
+    cat > "$WEBROOT/post-$i.html" <<HTML
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="/favicon.svg"><title>${titles[i]} · $title</title>
+<style>$style</style></head><body><main>
+<header><a href="/">$title</a><nav><a href="/">首页</a><a href="/about.html">关于</a></nav></header>
+<time>$d</time><h1>${titles[i]}</h1>
+<p>${bodies[i]}</p><p>${bodies[(i + 2) % 6]}</p><p>${bodies[(i + 4) % 6]}</p>
+<footer>$title</footer></main></body></html>
+HTML
+  done
   cat > "$WEBROOT/index.html" <<HTML
 <!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
@@ -238,14 +264,21 @@ if [[ ! -f $WEBROOT/index.html ]]; then
 <meta name="description" content="$desc">
 <link rel="icon" href="/favicon.svg">
 <title>$title</title>
-<style>body{margin:0;background:$bg;color:$fg;font-family:system-ui,-apple-system,"Noto Sans CJK SC",sans-serif;line-height:1.9}
-main{max-width:880px;margin:auto;padding:64px 28px}small{letter-spacing:.18em;color:$accent}
-h1{font-size:clamp(32px,6vw,56px);line-height:1.3;margin:14px 0}h2{font-size:22px;margin-top:30px}
-article{padding:12px 0 24px;border-bottom:1px solid ${accent}33}footer{margin-top:40px;color:$accent;font-size:14px}</style>
+<style>$style</style>
 </head><body><main>
+<header><a href="/">$title</a><nav><a href="/">首页</a><a href="/about.html">关于</a></nav></header>
 <small>${sub^^}</small><h1>$title</h1><p>$intro</p>
-<article><h2>近来的记录</h2><p>有些事不用急着想明白，先把眼前的生活照顾好。季节换了颜色，节奏也跟着慢下来。</p></article>
-<article><h2>关于这里</h2><p>一处安静的个人记录空间，写下旅途、阅读与生活里的小事。</p></article>
+$articles
+<footer>$title</footer></main></body></html>
+HTML
+  cat > "$WEBROOT/about.html" <<HTML
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="/favicon.svg"><title>关于 · $title</title>
+<style>$style</style></head><body><main>
+<header><a href="/">$title</a><nav><a href="/">首页</a><a href="/about.html">关于</a></nav></header>
+<h1>关于这里</h1><p>$intro</p><p>一处安静的个人记录空间，写下旅途、阅读与生活里的小事。不定期更新，谢谢路过。</p>
 <footer>$title</footer></main></body></html>
 HTML
   printf '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="%s"/><circle cx="32" cy="32" r="12" fill="%s"/></svg>\n' \
