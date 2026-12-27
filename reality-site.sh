@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # reality-site.sh — REALITY 本机伪装站部署器（Debian/Ubuntu）
-# 版本 1.1.2
+# 版本 1.1.3
 #
 # 用法（交互式，直接运行按提示填写）：
 #   sudo bash reality-site.sh
@@ -18,7 +18,7 @@
 
 set -Eeuo pipefail
 
-VERSION=1.1.2
+VERSION=1.1.3
 CONFIG=/etc/caddy/Caddyfile
 FRAGMENT=/etc/caddy/conf.d/reality-site.caddy
 STATE=/etc/caddy/reality-site.state
@@ -113,9 +113,9 @@ fi
 # ---------- 参数校验 ----------
 check_platform
 
-# 交互式补全：没给的参数逐个问（给了参数的项跳过，可混合使用）
-if [[ -z $DOMAIN || -z $DNS_MODE ]]; then
-  [[ -t 0 ]] || die '缺少参数且不在交互终端。请用 --domain 指定域名，或在终端里直接运行。'
+# 交互式补全：没给域名的才进交互；给了域名即非交互，dns/port 用默认值
+if [[ -z $DOMAIN ]]; then
+  [[ -t 0 ]] || die '缺少域名参数且不在交互终端。请用 --domain 指定域名，或在终端里直接运行。'
   say '=== REALITY 本机伪装站部署 ==='
   echo '先确认：域名 A 记录已指向本机 IPv4，且关闭 CDN 代理（Cloudflare 关小黄云）。'
   while [[ -z $DOMAIN ]]; do
@@ -195,6 +195,11 @@ local4=$(ip -4 -o addr show scope global 2>/dev/null | awk '{split($4,a,"/"); pr
 if [[ -n $resolved4 && -n $local4 ]] && ! grep -qxF -f <(echo "$local4") <<< "$resolved4"; then
   echo "警告：$DOMAIN 解析到 ${resolved4//$'\n'/ }，与本机公网 IPv4（${local4//$'\n'/ }）不一致。HTTP-01 可能失败，请确认 A 记录指向本机且关闭 CDN 代理。" >&2
 fi
+resolved6=$(getent ahostsv6 "$DOMAIN" 2>/dev/null | awk '{print $1}' | grep -v '^::ffff:' | sort -u || true)
+local6=$(ip -6 -o addr show scope global 2>/dev/null | awk '{split($4,a,"/"); print a[1]}' | sort -u || true)
+if [[ -n $resolved6 ]] && ! grep -qxF -f <(echo "$local6") <<< "$resolved6"; then
+  echo "警告：$DOMAIN 有 AAAA 记录（${resolved6//$'\n'/ }）但不指向本机 IPv6。Let's Encrypt 可能走 IPv6 验证导致失败，建议删除错误 AAAA 或改对。" >&2
+fi
 
 say '=== 即将部署 ==='
 printf '域名：%s\n本机网站：127.0.0.1:%s（仅本机，公网 443 留给 Xray）\n证书模式：%s\n' \
@@ -230,6 +235,9 @@ TLS_LINE=''
 if [[ $DNS_MODE == cloudflare ]]; then
   say '用 certbot + Cloudflare DNS-01 申请证书……'
   export DEBIAN_FRONTEND=noninteractive
+  if has certbot && [[ $(readlink -f "$(command -v certbot)") == /snap/* ]]; then
+    die '检测到 Snap 版 Certbot，与 apt 版插件不兼容。请先卸载 Snap 版（snap remove certbot），或改用 HTTP-01 模式。'
+  fi
   if ! has certbot || ! python3 -c 'import certbot_dns_cloudflare' 2>/dev/null; then
     apt-get update -qq; apt-get install -y -qq certbot python3-certbot-dns-cloudflare >/dev/null
   fi
@@ -248,12 +256,19 @@ trap 'rm -rf "\$tmp"' EXIT
 install -o root -g caddy -m 644 "\$RENEWED_LINEAGE/fullchain.pem" "\$tmp/fullchain.pem" || exit 1
 install -o root -g caddy -m 640 "\$RENEWED_LINEAGE/privkey.pem" "\$tmp/privkey.pem" || exit 1
 # 验证证书与私钥匹配后再替换，避免半套证书
+openssl x509 -in "\$tmp/fullchain.pem" -noout 2>/dev/null || { echo "reality-site: 证书解析失败，未替换" >&2; exit 1; }
+openssl pkey -in "\$tmp/privkey.pem" -noout 2>/dev/null || { echo "reality-site: 私钥解析失败，未替换" >&2; exit 1; }
 cert_hash=\$(openssl x509 -in "\$tmp/fullchain.pem" -pubkey -noout | openssl pkey -pubin -outform DER 2>/dev/null | sha256sum | cut -d' ' -f1)
 key_hash=\$(openssl pkey -in "\$tmp/privkey.pem" -pubout -outform DER 2>/dev/null | sha256sum | cut -d' ' -f1)
 [ -n "\$cert_hash" ] && [ "\$cert_hash" = "\$key_hash" ] || { echo "reality-site: 证书与私钥不匹配，未替换" >&2; exit 1; }
 cp -p "$CERT_DIR/fullchain.pem" "\$tmp/fullchain.bak" 2>/dev/null || true
 cp -p "$CERT_DIR/privkey.pem" "\$tmp/privkey.bak" 2>/dev/null || true
-mv "\$tmp/fullchain.pem" "$CERT_DIR/fullchain.pem" && mv "\$tmp/privkey.pem" "$CERT_DIR/privkey.pem" || exit 1
+if ! mv "\$tmp/fullchain.pem" "$CERT_DIR/fullchain.pem" || ! mv "\$tmp/privkey.pem" "$CERT_DIR/privkey.pem"; then
+  [ -f "\$tmp/fullchain.bak" ] && cp -p "\$tmp/fullchain.bak" "$CERT_DIR/fullchain.pem"
+  [ -f "\$tmp/privkey.bak" ] && cp -p "\$tmp/privkey.bak" "$CERT_DIR/privkey.pem"
+  echo "reality-site: 证书替换失败，已恢复旧证书" >&2
+  exit 1
+fi
 if ! systemctl reload caddy; then
   [ -f "\$tmp/fullchain.bak" ] && cp -p "\$tmp/fullchain.bak" "$CERT_DIR/fullchain.pem"
   [ -f "\$tmp/privkey.bak" ] && cp -p "\$tmp/privkey.bak" "$CERT_DIR/privkey.pem"
@@ -370,6 +385,12 @@ rollback() {
     systemctl reload caddy 2>/dev/null || true
   fi
   echo '已回滚到部署前的 Caddy 配置状态。' >&2
+  # 首次部署失败：清理本次留下的凭据/钩子/同步证书，避免残留 Token
+  if [[ ! -f $STATE && $DNS_MODE == cloudflare ]]; then
+    rm -f "$CF_CRED" /etc/letsencrypt/renewal-hooks/deploy/reality-site.sh
+    rm -rf "$CERT_DIR"
+    echo '已清理本次部署留下的 Cloudflare 凭据、续期钩子和同步证书。' >&2
+  fi
 }
 # 主配置：不存在则创建（带全局选项+import）；已存在则只确保有 import 行，不动用户站点
 if [[ ! -f $CONFIG ]]; then
