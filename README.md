@@ -15,23 +15,17 @@ curl -fL https://raw.githubusercontent.com/sailtechtop/reality-site/main/reality
 sudo bash /root/reality-site.sh
 ```
 
-直接运行进入交互式部署，按提示填域名、选证书验证方式即可。
+直接运行进入交互式部署，按提示填域名即可。
 也可以参数一次给全（非交互）：`sudo bash /root/reality-site.sh --domain blog.example.com --yes`
 
 默认走 HTTP-01 验证（需公网 80 可达），Caddy 自动申请和续期证书。
 只给这一个子域名签证书：根域名不进证书、也不要解析到本机，避免两个入口互相绑定。
 
-不想开 80 端口可用 Cloudflare DNS-01（域名需托管在 Cloudflare，
-令牌只授权该域名区域的 DNS 编辑，不要用 Global API Key）：
+证书只给伪装站用，不要和 3X-UI 面板、HY2 共用：共用同一张证书，
+不同端口、不同服务会被证书指纹关联到同一台机器。面板和 HY2 直接用
+3X-UI 的 IP 证书（自动续签），不需要域名。
 
-```bash
-sudo CF_API_TOKEN=你的令牌 bash /root/reality-site.sh --domain blog.example.com --dns cloudflare
-```
-
-DNS-01 模式下证书同步到 `/etc/ssl/reality-site/`，续期自动更新。
-这张证书只给伪装站用，不要和 3X-UI 面板、HY2 共用：共用同一张证书，
-不同端口、不同服务会被证书指纹关联到同一台机器。面板和 HY2 各自
-另签一张免费证书即可。
+80 端口被商家封禁的机器不适用本脚本，Reality 直接偷微软即可。
 
 ## 3X-UI 里填
 
