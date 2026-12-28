@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # reality-site.sh — REALITY 本机伪装站部署器（Debian/Ubuntu）
-# 版本 1.2.2
+# 版本 1.2.3
 #
 # 用法（交互式，直接运行按提示填写）：
 #   sudo bash reality-site.sh
@@ -16,7 +16,7 @@
 
 set -Eeuo pipefail
 
-VERSION=1.2.2
+VERSION=1.2.3
 CONFIG=/etc/caddy/Caddyfile
 FRAGMENT=/etc/caddy/conf.d/reality-site.caddy
 STATE=/etc/caddy/reality-site.state
@@ -97,7 +97,20 @@ if ((UNINSTALL)); then
     systemctl disable --now caddy 2>/dev/null || true
     rm -f "$CONFIG"
   else
-    systemctl reload caddy 2>/dev/null || true
+    # 卸载后校验剩余配置并确认 reload 真正生效，不静默忽略失败
+    if has caddy && [[ -f $CONFIG ]] \
+       && ! caddy validate --config "$CONFIG" --adapter caddyfile >/dev/null 2>&1; then
+      echo '警告：卸载后剩余 Caddy 配置校验失败，请人工检查：caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile' >&2
+    fi
+    if systemctl is-active --quiet caddy; then
+      if systemctl reload caddy 2>/dev/null; then
+        echo 'Caddy 已 reload，伪装站配置已从运行中移除。'
+      else
+        echo '警告：Caddy reload 失败，磁盘上的伪装站配置已删除，但运行中的 Caddy 可能仍保留旧配置。请人工处理：systemctl reload caddy 或 systemctl restart caddy' >&2
+      fi
+    else
+      echo '提示：Caddy 当前未运行，无需 reload。'
+    fi
   fi
   state_mode=$(sed -n 's/^dns_mode=//p' "$STATE" 2>/dev/null || true)
   rm -f "$STATE"
@@ -281,7 +294,7 @@ BACKUP_FILE='' MAIN_BACKUP='' MAIN_CREATED=0
 install -d -m 755 "$(dirname "$FRAGMENT")"
 if [[ -f $FRAGMENT ]]; then
   install -d -m 700 "$BACKUP_ROOT"
-  BACKUP_FILE="$BACKUP_ROOT/reality-site.caddy.$(date +%Y%m%d-%H%M%S)"
+  BACKUP_FILE="$BACKUP_ROOT/reality-site.caddy.$(date +%Y%m%d-%H%M%S)-$$"
   cp -p "$FRAGMENT" "$BACKUP_FILE"
   ls -t "$BACKUP_ROOT"/reality-site.caddy.* 2>/dev/null | tail -n +4 | xargs -r rm -f
 fi
@@ -289,7 +302,7 @@ fi
 # 都会改它，失败回滚时要能恢复到部署前原样（已有 import 时同样如此）
 if [[ -f $CONFIG ]]; then
   install -d -m 700 "$BACKUP_ROOT"
-  MAIN_BACKUP="$BACKUP_ROOT/Caddyfile.main.$(date +%Y%m%d-%H%M%S)"
+  MAIN_BACKUP="$BACKUP_ROOT/Caddyfile.main.$(date +%Y%m%d-%H%M%S)-$$"
   cp -p "$CONFIG" "$MAIN_BACKUP"
   ls -t "$BACKUP_ROOT"/Caddyfile.main.* 2>/dev/null | tail -n +4 | xargs -r rm -f
 fi
@@ -309,6 +322,14 @@ rollback() {
     systemctl reload caddy 2>/dev/null || true
   fi
   echo '已回滚到部署前的 Caddy 配置状态。' >&2
+  # 回滚后验证恢复的配置本身是否有效；原配置部署前就坏的话会在这里暴露
+  if [[ -f $CONFIG ]] && has caddy; then
+    if caddy validate --config "$CONFIG" --adapter caddyfile >/dev/null 2>&1; then
+      echo '回滚后配置校验：通过。' >&2
+    else
+      echo '警告：回滚后配置校验仍失败，说明部署前的原始配置可能本身有问题，请人工检查：caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile' >&2
+    fi
+  fi
 }
 # 主配置：不存在则创建（带全局选项+import）；已存在则只确保有 import 行，不动用户站点
 if [[ ! -f $CONFIG ]]; then
