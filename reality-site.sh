@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # reality-site.sh — REALITY 本机伪装站部署器（Debian/Ubuntu）
-# 版本 1.2.3
+# 版本 1.2.4
 #
 # 用法（交互式，直接运行按提示填写）：
 #   sudo bash reality-site.sh
@@ -16,7 +16,7 @@
 
 set -Eeuo pipefail
 
-VERSION=1.2.3
+VERSION=1.2.4
 CONFIG=/etc/caddy/Caddyfile
 FRAGMENT=/etc/caddy/conf.d/reality-site.caddy
 STATE=/etc/caddy/reality-site.state
@@ -94,8 +94,17 @@ if ((UNINSTALL)); then
   main_sites=$(grep -cE '^[A-Za-z0-9*].*\{[[:space:]]*$' "$CONFIG" 2>/dev/null || true)
   if grep -q 'reality-site:managed-main' "$CONFIG" 2>/dev/null \
      && [[ $main_sites -le 0 ]] && ! ls /etc/caddy/conf.d/*.caddy >/dev/null 2>&1; then
-    systemctl disable --now caddy 2>/dev/null || true
     rm -f "$CONFIG"
+    # 恢复部署前记录的服务状态（旧状态文件没有记录时按停用处理）
+    was_active=$(sed -n 's/^caddy_was_active=//p' "$STATE" 2>/dev/null || true)
+    was_enabled=$(sed -n 's/^caddy_was_enabled=//p' "$STATE" 2>/dev/null || true)
+    if [[ $was_enabled == 1 ]]; then systemctl enable caddy >/dev/null 2>&1 || true
+    else systemctl disable caddy >/dev/null 2>&1 || true; fi
+    if [[ $was_active == 1 ]]; then
+      systemctl restart caddy 2>/dev/null || echo '警告：恢复原 Caddy 服务失败，请人工检查：systemctl status caddy' >&2
+    else
+      systemctl stop caddy 2>/dev/null || true
+    fi
   else
     # 卸载后校验剩余配置并确认 reload 真正生效，不静默忽略失败
     if has caddy && [[ -f $CONFIG ]] \
@@ -291,6 +300,10 @@ chmod 755 "$WEBROOT"; chmod 644 "$WEBROOT"/* 2>/dev/null || true
 
 # ---------- 备份（只保留最近 3 份）+ 写配置 ----------
 BACKUP_FILE='' MAIN_BACKUP='' MAIN_CREATED=0
+# 记录部署前 Caddy 服务状态：没有默认 Caddyfile 不代表没有用户自己的 Caddy
+# （可能用自定义 systemd 参数跑其他配置），回滚/卸载要恢复原状态而非无条件 disable
+CADDY_WAS_ACTIVE=0; systemctl is-active --quiet caddy 2>/dev/null && CADDY_WAS_ACTIVE=1
+CADDY_WAS_ENABLED=0; [[ $(systemctl is-enabled caddy 2>/dev/null || true) == enabled ]] && CADDY_WAS_ENABLED=1
 install -d -m 755 "$(dirname "$FRAGMENT")"
 if [[ -f $FRAGMENT ]]; then
   install -d -m 700 "$BACKUP_ROOT"
@@ -314,7 +327,14 @@ rollback() {
   fi
   if ((MAIN_CREATED)); then
     rm -f "$CONFIG"
-    systemctl disable --now caddy 2>/dev/null || true
+    # 恢复部署前服务状态：原本在跑（自定义配置）就重启回去，原本没跑才停
+    if ((CADDY_WAS_ENABLED)); then systemctl enable caddy >/dev/null 2>&1 || true
+    else systemctl disable caddy >/dev/null 2>&1 || true; fi
+    if ((CADDY_WAS_ACTIVE)); then
+      systemctl restart caddy 2>/dev/null || echo '警告：恢复原 Caddy 服务失败，请人工检查：systemctl status caddy' >&2
+    else
+      systemctl stop caddy 2>/dev/null || true
+    fi
   elif [[ -n $MAIN_BACKUP && -f $MAIN_BACKUP ]]; then
     cp -p "$MAIN_BACKUP" "$CONFIG"
     systemctl reload caddy 2>/dev/null || systemctl restart caddy 2>/dev/null || true
@@ -405,13 +425,10 @@ if [[ $old_mode == cloudflare ]]; then
   echo '已清理旧版 DNS-01 的 Cloudflare 凭据、续期钩子和同步证书。'
   echo '提示：certbot 证书本体未自动删除，如需清理：certbot delete --cert-name <旧域名>'
 fi
-# 验证通过后才写部署状态
-printf 'domain=%s\nlocal_port=%s\ndns_mode=http\nversion=%s\n' "$DOMAIN" "$PORT" "$VERSION" > "$STATE"
-chmod 600 "$STATE"
-
 hver=$(curl -s --noproxy '*' --http2 --max-time 5 --resolve "$DOMAIN:$PORT:127.0.0.1" \
   -o /dev/null -w '%{http_version}' "https://$DOMAIN:$PORT/" || true)
-[[ $hver == 2 ]] && echo 'HTTP/2：OK' || echo "警告：未协商到 HTTP/2（实际 $hver）"
+HTTP2_OK=0; [[ $hver == 2 ]] && HTTP2_OK=1
+((HTTP2_OK)) && echo 'HTTP/2：OK' || echo "警告：未协商到 HTTP/2（实际 $hver）"
 
 if has openssl; then
   tls=$(echo | openssl s_client -connect "127.0.0.1:$PORT" -servername "$DOMAIN" \
@@ -427,6 +444,10 @@ if has openssl; then
 fi
 
 REALITY_OK=${REALITY_OK:-0}
+# 全部检查做完才写部署状态，兼容性结果一并记录方便后续诊断
+printf 'domain=%s\nlocal_port=%s\ndns_mode=http\nversion=%s\nreality_compatible=%s\nhttp2=%s\ncaddy_was_active=%s\ncaddy_was_enabled=%s\n' \
+  "$DOMAIN" "$PORT" "$VERSION" "$REALITY_OK" "$HTTP2_OK" "$CADDY_WAS_ACTIVE" "$CADDY_WAS_ENABLED" > "$STATE"
+chmod 600 "$STATE"
 if ((REALITY_OK)); then
   say '=== 部署完成，REALITY 兼容性检查通过。3X-UI 里这样填 ==='
 else
