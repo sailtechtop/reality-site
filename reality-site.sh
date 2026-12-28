@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # reality-site.sh — REALITY 本机伪装站部署器（Debian/Ubuntu）
-# 版本 1.2.4
+# 版本 1.2.5
 #
 # 用法（交互式，直接运行按提示填写）：
 #   sudo bash reality-site.sh
@@ -16,7 +16,7 @@
 
 set -Eeuo pipefail
 
-VERSION=1.2.4
+VERSION=1.2.5
 CONFIG=/etc/caddy/Caddyfile
 FRAGMENT=/etc/caddy/conf.d/reality-site.caddy
 STATE=/etc/caddy/reality-site.state
@@ -327,19 +327,18 @@ rollback() {
   fi
   if ((MAIN_CREATED)); then
     rm -f "$CONFIG"
-    # 恢复部署前服务状态：原本在跑（自定义配置）就重启回去，原本没跑才停
-    if ((CADDY_WAS_ENABLED)); then systemctl enable caddy >/dev/null 2>&1 || true
-    else systemctl disable caddy >/dev/null 2>&1 || true; fi
-    if ((CADDY_WAS_ACTIVE)); then
-      systemctl restart caddy 2>/dev/null || echo '警告：恢复原 Caddy 服务失败，请人工检查：systemctl status caddy' >&2
-    else
-      systemctl stop caddy 2>/dev/null || true
-    fi
   elif [[ -n $MAIN_BACKUP && -f $MAIN_BACKUP ]]; then
     cp -p "$MAIN_BACKUP" "$CONFIG"
-    systemctl reload caddy 2>/dev/null || systemctl restart caddy 2>/dev/null || true
+  fi
+  # 无论主配置是新建还是原有，回滚都恢复部署前记录的服务状态：
+  # 原本没在跑就停掉（部署中 enable/start 的不留），原本在跑就 reload/restart 回去
+  if ((CADDY_WAS_ENABLED)); then systemctl enable caddy >/dev/null 2>&1 || true
+  else systemctl disable caddy >/dev/null 2>&1 || true; fi
+  if ((CADDY_WAS_ACTIVE)); then
+    systemctl reload caddy 2>/dev/null || systemctl restart caddy 2>/dev/null \
+      || echo '警告：恢复原 Caddy 服务失败，请人工检查：systemctl status caddy' >&2
   else
-    systemctl reload caddy 2>/dev/null || true
+    systemctl stop caddy 2>/dev/null || true
   fi
   echo '已回滚到部署前的 Caddy 配置状态。' >&2
   # 回滚后验证恢复的配置本身是否有效；原配置部署前就坏的话会在这里暴露
