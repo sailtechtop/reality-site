@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # reality-site.sh — REALITY 本机伪装站部署器（Debian/Ubuntu）
-# 版本 1.2.5
+# 版本 1.2.6
 #
 # 用法（交互式，直接运行按提示填写）：
 #   sudo bash reality-site.sh
@@ -16,7 +16,7 @@
 
 set -Eeuo pipefail
 
-VERSION=1.2.5
+VERSION=1.2.6
 CONFIG=/etc/caddy/Caddyfile
 FRAGMENT=/etc/caddy/conf.d/reality-site.caddy
 STATE=/etc/caddy/reality-site.state
@@ -120,6 +120,12 @@ if ((UNINSTALL)); then
     else
       echo '提示：Caddy 当前未运行，无需 reload。'
     fi
+    # 恢复部署前的 enabled 状态（部署时脚本 enable 过的要撤销）；
+    # 只恢复 enabled 不动 active：其他站点可能正靠当前运行的 Caddy 服务。
+    # 旧状态文件没有记录时不猜、不动用户现有设置。
+    was_enabled=$(sed -n 's/^caddy_was_enabled=//p' "$STATE" 2>/dev/null || true)
+    if [[ $was_enabled == 1 ]]; then systemctl enable caddy >/dev/null 2>&1 || true
+    elif [[ $was_enabled == 0 ]]; then systemctl disable caddy >/dev/null 2>&1 || true; fi
   fi
   state_mode=$(sed -n 's/^dns_mode=//p' "$STATE" 2>/dev/null || true)
   rm -f "$STATE"
