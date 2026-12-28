@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # reality-site.sh — REALITY 本机伪装站部署器（Debian/Ubuntu）
-# 版本 1.2.1
+# 版本 1.2.2
 #
 # 用法（交互式，直接运行按提示填写）：
 #   sudo bash reality-site.sh
@@ -16,7 +16,7 @@
 
 set -Eeuo pipefail
 
-VERSION=1.2.1
+VERSION=1.2.2
 CONFIG=/etc/caddy/Caddyfile
 FRAGMENT=/etc/caddy/conf.d/reality-site.caddy
 STATE=/etc/caddy/reality-site.state
@@ -285,6 +285,14 @@ if [[ -f $FRAGMENT ]]; then
   cp -p "$FRAGMENT" "$BACKUP_FILE"
   ls -t "$BACKUP_ROOT"/reality-site.caddy.* 2>/dev/null | tail -n +4 | xargs -r rm -f
 fi
+# 主配置只要已存在就先备份：后面无论是追加 import 还是 caddy fmt --overwrite
+# 都会改它，失败回滚时要能恢复到部署前原样（已有 import 时同样如此）
+if [[ -f $CONFIG ]]; then
+  install -d -m 700 "$BACKUP_ROOT"
+  MAIN_BACKUP="$BACKUP_ROOT/Caddyfile.main.$(date +%Y%m%d-%H%M%S)"
+  cp -p "$CONFIG" "$MAIN_BACKUP"
+  ls -t "$BACKUP_ROOT"/Caddyfile.main.* 2>/dev/null | tail -n +4 | xargs -r rm -f
+fi
 rollback() {
   if [[ -n $BACKUP_FILE && -f $BACKUP_FILE ]]; then
     cp -p "$BACKUP_FILE" "$FRAGMENT"
@@ -318,9 +326,6 @@ ${EMAIL:+    email $EMAIL
 import /etc/caddy/conf.d/*.caddy
 EOF
 elif ! grep -Eq '^[[:space:]]*import[[:space:]]+/etc/caddy/conf\.d/' "$CONFIG"; then
-  install -d -m 700 "$BACKUP_ROOT"
-  MAIN_BACKUP="$BACKUP_ROOT/Caddyfile.main.$(date +%Y%m%d-%H%M%S)"
-  cp -p "$CONFIG" "$MAIN_BACKUP"
   printf '\nimport /etc/caddy/conf.d/*.caddy\n' >> "$CONFIG"
   echo '提示：已在现有 Caddyfile 末尾添加 conf.d import 行（原文件已备份），未改动你的其他站点。'
 fi
