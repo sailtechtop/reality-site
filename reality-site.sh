@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # reality-site.sh — REALITY 本机伪装站部署器（Debian/Ubuntu）
-# 版本 1.2.0
+# 版本 1.2.1
 #
 # 用法（交互式，直接运行按提示填写）：
 #   sudo bash reality-site.sh
@@ -16,7 +16,7 @@
 
 set -Eeuo pipefail
 
-VERSION=1.2.0
+VERSION=1.2.1
 CONFIG=/etc/caddy/Caddyfile
 FRAGMENT=/etc/caddy/conf.d/reality-site.caddy
 STATE=/etc/caddy/reality-site.state
@@ -342,7 +342,9 @@ https://$DOMAIN:$PORT, https://:$PORT {
     file_server
 }
 EOF
-caddy fmt --overwrite "$CONFIG" >/dev/null
+if ! caddy fmt --overwrite "$CONFIG" >/dev/null; then
+  rollback; die 'Caddy 配置格式化失败，已回滚。'
+fi
 if ! caddy validate --config "$CONFIG" --adapter caddyfile >/dev/null; then
   rollback; die 'Caddy 配置校验失败，未启动。'
 fi
@@ -366,6 +368,16 @@ done
 if ((!ok)); then
   rollback
   die "本机 HTTPS 未返回 200。看日志：journalctl -u caddy -n 60 --no-pager"
+fi
+# 升级清理：旧版 DNS-01 部署的凭据/钩子/同步证书，本版不再需要。
+# 只在旧状态明确记录 cloudflare 时删（证明是本脚本建的）；放在验证通过之后，
+# 部署失败回滚时旧站仍能用旧证书。certbot 证书本体不删，提示手动清理。
+old_mode=$(sed -n 's/^dns_mode=//p' "$STATE" 2>/dev/null || true)
+if [[ $old_mode == cloudflare ]]; then
+  rm -rf "$CERT_DIR"
+  rm -f "$CF_CRED" /etc/letsencrypt/renewal-hooks/deploy/reality-site.sh
+  echo '已清理旧版 DNS-01 的 Cloudflare 凭据、续期钩子和同步证书。'
+  echo '提示：certbot 证书本体未自动删除，如需清理：certbot delete --cert-name <旧域名>'
 fi
 # 验证通过后才写部署状态
 printf 'domain=%s\nlocal_port=%s\ndns_mode=http\nversion=%s\n' "$DOMAIN" "$PORT" "$VERSION" > "$STATE"
