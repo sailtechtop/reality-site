@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # reality-site.sh — REALITY 本机伪装站部署器（Debian/Ubuntu）
-# 版本 1.2.6
+# 版本 1.2.7
 #
 # 用法（交互式，直接运行按提示填写）：
 #   sudo bash reality-site.sh
@@ -16,7 +16,7 @@
 
 set -Eeuo pipefail
 
-VERSION=1.2.6
+VERSION=1.2.7
 CONFIG=/etc/caddy/Caddyfile
 FRAGMENT=/etc/caddy/conf.d/reality-site.caddy
 STATE=/etc/caddy/reality-site.state
@@ -356,9 +356,16 @@ rollback() {
     fi
   fi
 }
-# 主配置：不存在则创建（带全局选项+import）；已存在则只确保有 import 行，不动用户站点
-if [[ ! -f $CONFIG ]]; then
-  MAIN_CREATED=1
+# 判断主配置是否只是 Caddy 软件包自带的默认欢迎页（:80 + /usr/share/caddy），
+# 可能还带本脚本旧版追加的 import 行。默认欢迎页公网 HTTP 可见，等于自报家门，
+# 必须换掉；用户自己的任何站点都会让检测失败，走只加 import 的保守路径。
+is_package_default() {
+  local lines
+  lines=$(grep -vE '^[[:space:]]*(#|$)' "$CONFIG" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' | LC_ALL=C sort)
+  [[ $lines == $':80 {\nfile_server\nroot * /usr/share/caddy\n}' ]] \
+    || [[ $lines == $':80 {\nfile_server\nimport /etc/caddy/conf.d/*.caddy\nroot * /usr/share/caddy\n}' ]]
+}
+write_managed_main() {
   cat > "$CONFIG" <<EOF
 # reality-site:managed-main
 {
@@ -371,6 +378,15 @@ ${EMAIL:+    email $EMAIL
 }
 import /etc/caddy/conf.d/*.caddy
 EOF
+}
+# 主配置：不存在则创建（带全局选项+import）；只是软件包默认欢迎页则整体替换
+# （原文件已备份，回滚会恢复）；用户自己的配置则只确保有 import 行，不动其站点
+if [[ ! -f $CONFIG ]]; then
+  MAIN_CREATED=1
+  write_managed_main
+elif is_package_default; then
+  write_managed_main
+  echo '提示：检测到 Caddy 软件包默认欢迎页配置，已替换为本脚本的主配置（原文件已备份）。'
 elif ! grep -Eq '^[[:space:]]*import[[:space:]]+/etc/caddy/conf\.d/' "$CONFIG"; then
   printf '\nimport /etc/caddy/conf.d/*.caddy\n' >> "$CONFIG"
   echo '提示：已在现有 Caddyfile 末尾添加 conf.d import 行（原文件已备份），未改动你的其他站点。'
